@@ -37,6 +37,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="CursorVault.Regression" />
     <Resource Include="Assets\export_zip.png" />
     <Resource Include="Assets\CursorVault.ico" />
     <Resource Include="Assets\CursorVault_Logo.png" />

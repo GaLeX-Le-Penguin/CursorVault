@@ -1,3 +1,4 @@
+using System.Threading.Tasks;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -183,7 +184,7 @@ public partial class MainWindow : Window
         SettingsSortComboBox.SelectedIndex = SortIndexFromName(_settings.LibrarySort);
         InterfaceSizeComboBox.SelectedIndex = InterfaceSizeIndexFromName(_settings.InterfaceSize);
         FollowWindowsThemeCheckBox.IsChecked = _settings.FollowWindowsTheme;
-        PortableModeCheckBox.IsChecked = AppPaths.IsPortable;
+        PortableModeCheckBox.IsChecked = PortableModeService.RequestedMode;
         CurrentVersionText.Text = LF("Version actuelle : {0}", typeof(MainWindow).Assembly.GetName().Version);
         _initializingSettings = false;
     }
@@ -482,7 +483,7 @@ public partial class MainWindow : Window
             : LF("« {0} » retiré des favoris.", pack.Name);
     }
 
-    private void ImportFilesButton_Click(object sender, RoutedEventArgs e)
+    private async void ImportFilesButton_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new Microsoft.Win32.OpenFileDialog
         {
@@ -491,10 +492,10 @@ public partial class MainWindow : Window
             Multiselect = true
         };
         if (dialog.ShowDialog(this) != true) return;
-        ImportPaths(dialog.FileNames);
+        await ImportPathsAsync(dialog.FileNames);
     }
 
-    private void ImportFolderButton_Click(object sender, RoutedEventArgs e)
+    private async void ImportFolderButton_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new Microsoft.Win32.OpenFolderDialog
         {
@@ -502,22 +503,29 @@ public partial class MainWindow : Window
             Multiselect = false
         };
         if (dialog.ShowDialog(this) != true) return;
-        ImportPaths(new[] { dialog.FolderName });
+        await ImportPathsAsync(new[] { dialog.FolderName });
     }
 
-    private void ImportPaths(IEnumerable<string> paths)
+    private bool _importing;
+
+    private async Task ImportPathsAsync(IEnumerable<string> paths)
     {
+        if (_importing) return;
+        _importing = true;
+        IsEnabled = false;
         try
         {
-            var existing = _allPacks
+            StatusText.Text = L("Import en cours…");
+            var library = _allPacks.ToArray();
+            var existing = await Task.Run(() => library
                 .GroupBy(p => _packService.ComputePackFingerprint(p), StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-            var imported = _packService.ImportDroppedFiles(paths).ToList();
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase));
+            var imported = await Task.Run(() => _packService.ImportDroppedFiles(paths)
+                .Select(p => (Pack: p, Fingerprint: _packService.ComputePackFingerprint(p))).ToList());
             var kept = new List<CursorPack>();
 
-            foreach (var pack in imported)
+            foreach (var (pack, fingerprint) in imported)
             {
-                var fingerprint = _packService.ComputePackFingerprint(pack);
                 if (existing.TryGetValue(fingerprint, out var duplicate) && !duplicate.Id.Equals(pack.Id, StringComparison.OrdinalIgnoreCase))
                 {
                     var answer = System.Windows.MessageBox.Show(this,
@@ -525,11 +533,12 @@ public partial class MainWindow : Window
                         "CursorVault - Doublon", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
                     if (answer == MessageBoxResult.Yes)
                     {
+                        _packService.DeletePack(duplicate, pack);
+                        existing[fingerprint] = pack;
                         var wasFavorite = _settings.FavoritePackIds.Remove(duplicate.Id);
                         if (wasFavorite) _settings.FavoritePackIds.Add(pack.Id);
                         if (_settings.LightThemePackId.Equals(duplicate.Id, StringComparison.OrdinalIgnoreCase)) _settings.LightThemePackId = pack.Id;
                         if (_settings.DarkThemePackId.Equals(duplicate.Id, StringComparison.OrdinalIgnoreCase)) _settings.DarkThemePackId = pack.Id;
-                        _packService.DeletePack(duplicate);
                         kept.Add(pack);
                     }
                     else if (answer == MessageBoxResult.No)
@@ -559,7 +568,13 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            ReloadPacks();
             ShowError(ex);
+        }
+        finally
+        {
+            IsEnabled = true;
+            _importing = false;
         }
     }
 
@@ -569,10 +584,10 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
-    private void Window_Drop(object sender, DragEventArgs e)
+    private async void Window_Drop(object sender, DragEventArgs e)
     {
         if (e.Data.GetData(System.Windows.DataFormats.FileDrop) is string[] paths)
-            ImportPaths(paths);
+            await ImportPathsAsync(paths);
     }
 
     private void CreatePackButton_Click(object sender, RoutedEventArgs e)
@@ -694,11 +709,11 @@ public partial class MainWindow : Window
         if (answer != MessageBoxResult.Yes) return;
         try
         {
+            _packService.DeletePack(pack);
             _settings.FavoritePackIds.Remove(pack.Id);
             if (_settings.LightThemePackId.Equals(pack.Id, StringComparison.OrdinalIgnoreCase)) _settings.LightThemePackId = "";
             if (_settings.DarkThemePackId.Equals(pack.Id, StringComparison.OrdinalIgnoreCase)) _settings.DarkThemePackId = "";
             _settingsService.Save(_settings);
-            _packService.DeletePack(pack);
             ReloadPacks();
             StatusText.Text = LF("Pack « {0} » supprimé de CursorVault.", pack.Name);
         }
@@ -1159,6 +1174,7 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
+        if (_importing) { e.Cancel = true; return; }
         if (_forceClose || !_settings.MinimizeToTray) return;
         e.Cancel = true;
         HideToTray();
@@ -1441,6 +1457,8 @@ public partial class MainWindow : Window
         try
         {
             _backupService.Import(dialog.FileName);
+            _settings = _settingsService.Load();
+            InitializeSettingsControls();
             ReloadPacks();
             ReloadWindowsSchemes();
             RefreshHome();
@@ -1459,12 +1477,12 @@ public partial class MainWindow : Window
             PortableModeService.RequestMode(enable);
             SettingsStatusText.Text = enable
                 ? "Mode portable préparé. Redémarrez CursorVault pour utiliser le dossier Data à côté de l'exécutable."
-                : "Mode portable désactivé pour le prochain démarrage. Les données ont été copiées vers LocalAppData.";
+                : "Mode portable désactivé pour le prochain démarrage. Les données seront copiées vers LocalAppData au redémarrage.";
         }
         catch (Exception ex)
         {
             _initializingSettings = true;
-            PortableModeCheckBox.IsChecked = AppPaths.IsPortable;
+            PortableModeCheckBox.IsChecked = PortableModeService.RequestedMode;
             _initializingSettings = false;
             ShowError(ex);
         }
@@ -1488,7 +1506,7 @@ public partial class MainWindow : Window
     private void RefreshDiagnosticPage()
     {
         if (DiagnosticReportTextBox is null) return;
-        DiagnosticReportTextBox.Text = DiagnosticService.BuildReport(_settings, _allPacks.Count, _settings.FavoritePackIds.Count);
+        DiagnosticReportTextBox.Text = string.Join(Environment.NewLine, new[] { DiagnosticService.BuildReport(_settings, _allPacks.Count, _settings.FavoritePackIds.Count) }.Concat(_packService.LoadErrors));
         var u = StorageService.GetUsage();
         DiagnosticStorageText.Text = $"Packs : {FormatBytes(u.PacksBytes)} • Cache : {FormatBytes(u.TempBytes)} • Total : {FormatBytes(u.TotalBytes)}";
     }
@@ -1497,7 +1515,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            var report = DiagnosticService.BuildReport(_settings, _allPacks.Count, _settings.FavoritePackIds.Count);
+            var report = string.Join(Environment.NewLine, new[] { DiagnosticService.BuildReport(_settings, _allPacks.Count, _settings.FavoritePackIds.Count) }.Concat(_packService.LoadErrors));
             System.Windows.Clipboard.SetText(report);
             if (SettingsStatusText is not null) SettingsStatusText.Text = "Diagnostic copié dans le presse-papiers.";
             RefreshDiagnosticPage();

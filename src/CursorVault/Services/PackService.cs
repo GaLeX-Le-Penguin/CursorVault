@@ -36,30 +36,38 @@ public sealed class PackService
         }
     }
 
+    public List<string> LoadErrors { get; } = new();
+
     public List<CursorPack> LoadPacks()
     {
         AppPaths.Ensure();
+        LoadErrors.Clear();
         var result = new List<CursorPack>();
 
         foreach (var dir in Directory.GetDirectories(AppPaths.PacksRoot))
         {
             var manifest = Path.Combine(dir, "pack.json");
-            if (!File.Exists(manifest)) continue;
+            if (!File.Exists(manifest))
+            {
+                LoadErrors.Add($"Manifeste introuvable — {manifest}");
+                continue;
+            }
 
             try
             {
                 var pack = JsonSerializer.Deserialize<CursorPack>(File.ReadAllText(manifest), JsonOptions);
-                if (pack is null) continue;
+                if (pack is null) throw new InvalidDataException("Manifeste vide.");
                 pack.FolderPath = dir;
+                var before = JsonSerializer.Serialize(pack, JsonOptions);
                 NormalizeMetadata(pack);
+                if (before != JsonSerializer.Serialize(pack, JsonOptions)) SavePack(pack);
                 pack.SizeBytes = GetDirectorySize(dir);
                 pack.AddedAt = Directory.GetCreationTime(dir);
                 result.Add(pack);
-                SavePack(pack);
             }
-            catch
+            catch (Exception ex)
             {
-                // Un pack invalide est ignoré plutôt que de bloquer la bibliothèque entière.
+                LoadErrors.Add($"{manifest} — {ex.Message}");
             }
         }
 
@@ -183,20 +191,32 @@ public sealed class PackService
                 return imported;
             }
 
-            var candidate = Directory.GetDirectories(temp, "*", SearchOption.AllDirectories)
-                .Prepend(temp)
-                .Select(dir => new
-                {
-                    Dir = dir,
-                    Count = Directory.GetFiles(dir, "*.*", SearchOption.TopDirectoryOnly).Count(IsCursorFile)
-                })
-                .OrderByDescending(x => x.Count)
-                .FirstOrDefault(x => x.Count > 0);
-
-            if (candidate is null)
+            var folders = Directory.GetFiles(temp, "*", SearchOption.AllDirectories)
+                .Where(IsCursorFile).Select(file => Path.GetDirectoryName(file)!)
+                .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(dir => dir, StringComparer.OrdinalIgnoreCase).ToList();
+            if (folders.Count == 0)
                 throw new InvalidOperationException("L'archive ZIP ne contient aucun curseur .cur ou .ani.");
 
-            return new List<CursorPack> { ImportFolder(candidate.Dir) };
+            if (folders.Count == 1 && folders[0] == temp)
+            {
+                var pack = ImportFolder(temp);
+                RenamePack(pack, Path.GetFileNameWithoutExtension(archivePath));
+                return new List<CursorPack> { pack };
+            }
+
+            var packs = new List<CursorPack>();
+            foreach (var folder in folders)
+            {
+                if (folder != temp && !folders.Any(other => other.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                {
+                    packs.Add(ImportFolder(folder));
+                    continue;
+                }
+                var files = Directory.GetFiles(folder).Where(IsCursorFile).ToList();
+                var name = folder == temp ? Path.GetFileNameWithoutExtension(archivePath) : Path.GetFileName(folder);
+                packs.Add(ImportFiles(files, name));
+            }
+            return packs;
         }
         finally
         {
@@ -258,16 +278,17 @@ public sealed class PackService
             throw new InvalidOperationException("Le dossier du pack n'est pas défini.");
         NormalizeMetadata(pack);
         Directory.CreateDirectory(pack.FolderPath);
-        File.WriteAllText(Path.Combine(pack.FolderPath, "pack.json"), JsonSerializer.Serialize(pack, JsonOptions));
+        AtomicFile.WriteText(Path.Combine(pack.FolderPath, "pack.json"), JsonSerializer.Serialize(pack, JsonOptions));
     }
 
-    public void DeletePack(CursorPack pack)
+    public void DeletePack(CursorPack pack, CursorPack? replacement = null)
     {
         if (!Directory.Exists(pack.FolderPath)) return;
         var root = Path.GetFullPath(AppPaths.PacksRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         var full = Path.GetFullPath(pack.FolderPath);
         if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Suppression refusée en dehors de la bibliothèque CursorVault.");
+        new CursorSystemService().PreparePackRemoval(pack, replacement);
         Directory.Delete(full, recursive: true);
     }
 
@@ -275,8 +296,9 @@ public sealed class PackService
     {
         if (!Directory.Exists(pack.FolderPath))
             throw new DirectoryNotFoundException(pack.FolderPath);
-        if (File.Exists(destinationZip)) File.Delete(destinationZip);
-        ZipFile.CreateFromDirectory(pack.FolderPath, destinationZip, CompressionLevel.Optimal, includeBaseDirectory: true);
+        if (Path.GetFullPath(destinationZip).StartsWith(Path.GetFullPath(pack.FolderPath) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Choisissez une destination en dehors du pack.");
+        AtomicFile.Write(destinationZip, temp => ZipFile.CreateFromDirectory(pack.FolderPath, temp, CompressionLevel.Optimal, includeBaseDirectory: true));
     }
 
     public PackValidationResult ValidatePack(CursorPack pack)
@@ -338,6 +360,19 @@ public sealed class PackService
         };
     }
 
+    private readonly Dictionary<string, (long Length, DateTime Modified, string Hash)> _fileHashes = new(StringComparer.OrdinalIgnoreCase);
+
+    private string FingerprintFile(string path)
+    {
+        var file = new FileInfo(path);
+        if (_fileHashes.TryGetValue(path, out var cached) && cached.Length == file.Length && cached.Modified == file.LastWriteTimeUtc)
+            return cached.Hash;
+        using var stream = file.OpenRead();
+        var hash = Convert.ToHexString(SHA256.HashData(stream));
+        _fileHashes[path] = (file.Length, file.LastWriteTimeUtc, hash);
+        return hash;
+    }
+
     public string ComputePackFingerprint(CursorPack pack)
     {
         using var sha = SHA256.Create();
@@ -350,7 +385,7 @@ public sealed class PackService
                 continue;
             }
             var full = SafeResolve(pack, relative);
-            pieces.Add(role + ":" + (File.Exists(full) ? ComputeFileHash(full) : "missing:" + relative));
+            pieces.Add(role + ":" + (File.Exists(full) ? FingerprintFile(full) : "missing:" + relative));
         }
         return Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(string.Join("|", pieces))));
     }
