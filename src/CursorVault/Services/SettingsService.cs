@@ -35,6 +35,6 @@ public sealed class SettingsService
     public void Save(AppSettings settings)
     {
         AppPaths.Ensure();
-        File.WriteAllText(AppPaths.SettingsFile, JsonSerializer.Serialize(settings, Options));
+        AtomicFile.WriteText(AppPaths.SettingsFile, JsonSerializer.Serialize(settings, Options));
     }
 }

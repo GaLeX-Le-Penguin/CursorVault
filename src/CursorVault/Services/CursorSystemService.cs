@@ -38,12 +38,13 @@ public sealed class CursorSystemService
         var backup = new CursorBackup
         {
             SchemeName = Convert.ToString(key.GetValue("")) ?? "",
-            Values = KnownRoles.ToDictionary(role => role, role => Convert.ToString(key.GetValue(role)) ?? "",
+            PacksRoot = AppPaths.PacksRoot,
+            Values = KnownRoles.ToDictionary(role => role, role => (string?)Convert.ToString(key.GetValue(role, "", RegistryValueOptions.DoNotExpandEnvironmentNames)),
                 StringComparer.OrdinalIgnoreCase)
         };
 
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(backup, new JsonSerializerOptions { WriteIndented = true }));
+        AtomicFile.WriteText(path, JsonSerializer.Serialize(backup, new JsonSerializerOptions { WriteIndented = true }));
     }
 
     public void ApplyPack(
@@ -165,6 +166,48 @@ public sealed class CursorSystemService
         return result;
     }
 
+    public void PreparePackRemoval(CursorPack pack, CursorPack? replacement = null)
+    {
+        var current = ReadCurrentCursorValues(out _);
+        var changes = PlanPackRemoval(pack, replacement, current);
+        if (changes.Count == 0) return;
+        using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Cursors", true)
+            ?? throw new IOException("Impossible de modifier les curseurs Windows.");
+        var originals = changes.Keys.ToDictionary(role => role,
+            role => (Value: key.GetValue(role, "", RegistryValueOptions.DoNotExpandEnvironmentNames)!, Kind: key.GetValueKind(role)));
+        try
+        {
+            foreach (var (role, file) in changes) key.SetValue(role, file, RegistryValueKind.ExpandString);
+            ReloadWindowsCursors();
+        }
+        catch
+        {
+            foreach (var (role, original) in originals) key.SetValue(role, original.Value, original.Kind);
+            ReloadWindowsCursors();
+            throw;
+        }
+    }
+
+    internal static Dictionary<string, string> PlanPackRemoval(CursorPack pack, CursorPack? replacement,
+        IReadOnlyDictionary<string, string> current)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(pack.FolderPath)) + Path.DirectorySeparatorChar;
+        var changes = new Dictionary<string, string>();
+        foreach (var (role, value) in current)
+        {
+            if (!NormalizeCursorPath(value).StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
+            if (replacement is null)
+                throw new InvalidOperationException($"Le rôle Windows {role} utilise encore ce pack. Appliquez un autre modèle avant de le supprimer.");
+            if (!replacement.Cursors.TryGetValue(role, out var relative))
+                throw new InvalidOperationException($"Le pack de remplacement ne couvre pas le rôle actif {role}.");
+            var file = ResolvePackFile(replacement, relative);
+            if (!File.Exists(file)) throw new FileNotFoundException("Curseur de remplacement introuvable.", file);
+            changes.Add(role, file);
+        }
+
+        return changes;
+    }
+
     public void RestoreBackup() => RestoreBackup(AppPaths.BackupFile);
 
     public void RestoreBackup(string backupPath)
@@ -172,8 +215,7 @@ public sealed class CursorSystemService
         if (!File.Exists(backupPath))
             throw new FileNotFoundException("Aucune sauvegarde CursorVault n'existe encore.", backupPath);
 
-        var backup = JsonSerializer.Deserialize<CursorBackup>(File.ReadAllText(backupPath))
-            ?? throw new InvalidOperationException("La sauvegarde est invalide.");
+        var backup = ReadBackup(backupPath);
 
         using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Cursors", writable: true)
             ?? throw new InvalidOperationException("Impossible d'ouvrir la configuration des curseurs Windows en écriture.");
@@ -281,9 +323,18 @@ public sealed class CursorSystemService
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Windows n'a pas pu recharger les curseurs.");
     }
 
-    private sealed class CursorBackup
+    internal static CursorBackup ReadBackup(string path)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        if (!doc.RootElement.TryGetProperty("Values", out var values) || values.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Valeurs de curseurs absentes.");
+        return doc.RootElement.Deserialize<CursorBackup>() ?? throw new InvalidDataException("Sauvegarde de curseurs invalide.");
+    }
+
+    internal sealed class CursorBackup
     {
         public string? SchemeName { get; set; }
+        public string? PacksRoot { get; set; }
         public Dictionary<string, string?> Values { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }
